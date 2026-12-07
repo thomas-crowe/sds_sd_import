@@ -102,9 +102,12 @@ const IGNORED_MAC_VOLUMES = new Set([
   'com.apple.TimeMachine.localsnapshots',
 ]);
 
+// OpenShift's nodejs S2I image exposes port 8080 by default
+const defaultPort = (process.env.OPENSHIFT_BUILD_NAME || process.env.KUBERNETES_SERVICE_HOST) ? 8080 : 3080;
+
 const config = {
   host: CLI.host || process.env.HOST || '0.0.0.0',
-  port: Number(CLI.port || process.env.PORT || 3080),
+  port: Number(CLI.port || process.env.PORT || process.env.OPENSHIFT_NODEJS_PORT || defaultPort),
   watchIntervalMs: Number(process.env.WATCH_INTERVAL_MS || 3000),
   customWatchDir: CLI.watch || process.env.CUSTOM_WATCH_DIR || '',
 
@@ -433,10 +436,16 @@ class SDCardWatcher extends EventEmitter {
         }
       } catch (_) {}
     } else if (platform === 'linux') {
-      const user = os.userInfo().username || '';
+      // OpenShift runs pods with an arbitrary UID not present in /etc/passwd,
+      // which causes os.userInfo() to throw ERR_SYSTEM_ERROR if unguarded.
+      let user = process.env.USER || '';
+      try {
+        user = os.userInfo().username || user;
+      } catch (_) {
+        // Safely fall back when running under an arbitrary container UID
+      }
       const candidateParents = [
-        `/media/${user}`,
-        `/run/media/${user}`,
+        ...(user ? [`/media/${user}`, `/run/media/${user}`] : []),
         '/media',
         '/mnt',
         '/share/external', // QNAP USB / SD Card Reader mount directory
@@ -1408,6 +1417,289 @@ async function processQueueLoop() {
   }
 }
 
+// Stream raw video bytes uploaded directly from a user's browser (ideal for OpenShift / remote clients)
+async function handleBrowserStreamUpload(req, res, parsedUrl) {
+  // Pause immediately so no request bytes are missed while preparing target directories
+  req.pause();
+
+  const rawFilename = parsedUrl.searchParams.get('filename') || 'video.mp4';
+  const safeName = sanitizeFilename(rawFilename);
+  const relativePath = parsedUrl.searchParams.get('relativePath') || safeName;
+  const volumeName = parsedUrl.searchParams.get('volumeName') || 'BROWSER_SD_CARD';
+  const batchId = parsedUrl.searchParams.get('batchId') || uid('bbatch');
+  const jobId = parsedUrl.searchParams.get('jobId') || uid('bjob');
+  const expectedSize = Number(req.headers['content-length']) || Number(parsedUrl.searchParams.get('size')) || 0;
+  const destPath = resolveDestinationPath();
+
+  const existingIdx = state.queue.findIndex((j) => j.jobId === jobId);
+  if (existingIdx !== -1) state.queue.splice(existingIdx, 1);
+
+  const job = {
+    jobId,
+    batchId,
+    fileId: jobId,
+    name: safeName,
+    relativePath,
+    fullPath: null,
+    ext: (getExtension(safeName) || 'MP4').toUpperCase(),
+    size: expectedSize,
+    volumeName,
+    destinationPath: destPath,
+    destMode: config.destMode,
+    status: 'uploading',
+    progress: 0,
+    loadedBytes: 0,
+    speedBps: 0,
+    sha256: '',
+    errorMessage: '',
+    startedAt: Date.now(),
+    completedAt: null,
+    abortHandle: null,
+    emailSent: false,
+  };
+
+  state.queue.unshift(job);
+  broadcastSSE('queue', serializeQueue());
+
+  const hash = crypto.createHash('sha256');
+  let loaded = 0;
+  let lastEmit = Date.now();
+  let lastLoaded = 0;
+  let finished = false;
+  let aborted = false;
+
+  const updateProgress = (chunkLen) => {
+    loaded += chunkLen;
+    const now = Date.now();
+    if (now - lastEmit >= 160) {
+      const dt = Math.max(0.05, (now - lastEmit) / 1000);
+      job.speedBps = (loaded - lastLoaded) / dt;
+      job.loadedBytes = loaded;
+      job.size = Math.max(job.size, loaded);
+      job.progress = job.size > 0 ? Math.min(99, Math.round((loaded / job.size) * 100)) : 50;
+      lastEmit = now;
+      lastLoaded = loaded;
+      broadcastSSE('queue', serializeQueue());
+    }
+  };
+
+  const finalizeSuccess = async (logDetail) => {
+    if (finished || aborted) return;
+    finished = true;
+    job.sha256 = hash.digest('hex');
+    job.status = 'uploaded';
+    job.progress = 100;
+    job.size = Math.max(job.size, loaded);
+    job.loadedBytes = job.size;
+    job.speedBps = 0;
+    job.completedAt = Date.now();
+
+    logActivity('transfer', `Uploaded ${job.name} (Browser)`, logDetail, 'success');
+    broadcastSSE('queue', serializeQueue());
+
+    if (config.emailEnabled && config.emailFrequency === 'per-video' && !job.emailSent) {
+      job.emailSent = true;
+      await dispatchEmailNotification([job], job.destinationPath, job.volumeName).catch((err) => {
+        logActivity('email', 'Email Dispatch Error', err.message, 'error');
+      });
+    }
+
+    if (!res.writableEnded) {
+      sendJson(res, 200, {
+        ok: true,
+        job: {
+          jobId: job.jobId,
+          name: job.name,
+          size: job.size,
+          sha256: job.sha256,
+          destinationPath: job.destinationPath,
+          status: job.status,
+        },
+      });
+    }
+  };
+
+  const finalizeFailure = (statusCode, msg, isCancel = false) => {
+    if (finished || aborted) return;
+    aborted = true;
+    job.status = isCancel ? 'cancelled' : 'failed';
+    job.speedBps = 0;
+    job.errorMessage = isCancel ? '' : msg;
+    logActivity(
+      'transfer',
+      isCancel ? `Cancelled: ${job.name}` : `Browser Upload Failed: ${job.name}`,
+      isCancel ? 'Browser upload aborted by client.' : msg,
+      isCancel ? 'warning' : 'error'
+    );
+    broadcastSSE('queue', serializeQueue());
+    if (!res.writableEnded) {
+      sendJson(res, statusCode, { ok: false, error: msg });
+    }
+  };
+
+  // Mode A: Mounted QNAP Share / OpenShift PVC / Local Filesystem
+  if (config.destMode === 'share') {
+    const finalPath = path.join(destPath, safeName);
+    const partPath = `${finalPath}.part`;
+
+    try {
+      await fsp.mkdir(destPath, { recursive: true });
+    } catch (err) {
+      req.resume();
+      return finalizeFailure(500, `Cannot create QNAP directory "${destPath}": ${err.message}`);
+    }
+
+    const writeStream = fs.createWriteStream(partPath);
+    const cleanupPart = () => {
+      try { writeStream.destroy(); } catch (_) {}
+      fsp.unlink(partPath).catch(() => {});
+    };
+
+    job.abortHandle = () => {
+      cleanupPart();
+      finalizeFailure(499, 'Transfer aborted by user.', true);
+    };
+
+    req.on('data', (chunk) => {
+      hash.update(chunk);
+      updateProgress(chunk.length);
+    });
+
+    req.on('close', () => {
+      if (!req.complete && !finished && !aborted) {
+        cleanupPart();
+        finalizeFailure(499, 'Client disconnected before upload completed.', true);
+      }
+    });
+
+    req.on('error', (err) => {
+      cleanupPart();
+      finalizeFailure(500, `Upload stream error: ${err.message}`);
+    });
+
+    writeStream.on('error', (err) => {
+      cleanupPart();
+      finalizeFailure(500, `QNAP disk write error: ${err.message}`);
+    });
+
+    writeStream.on('finish', async () => {
+      if (aborted) return;
+      try {
+        await fsp.rename(partPath, finalPath);
+        await finalizeSuccess(`Saved ${formatBytes(loaded)} to ${finalPath} (SHA-256: ${hash.copy ? '' : ''}${job.sha256 ? '' : ''})`);
+      } catch (err) {
+        cleanupPart();
+        finalizeFailure(500, `Failed to finalize file on QNAP share: ${err.message}`);
+      }
+    });
+
+    req.pipe(writeStream);
+    req.resume();
+    return;
+  }
+
+  // Mode B: QNAP WebDAV Streaming PUT
+  if (config.destMode === 'webdav') {
+    const authHeader =
+      config.webdavUser || config.webdavPass
+        ? `Basic ${Buffer.from(`${config.webdavUser}:${config.webdavPass}`, 'utf8').toString('base64')}`
+        : '';
+
+    try {
+      await ensureWebdavFolders(destPath, authHeader);
+    } catch (err) {
+      req.resume();
+      return finalizeFailure(502, err.message);
+    }
+
+    const remoteFileUrl = `${destPath.replace(/\/+$/, '')}/${encodeURIComponent(safeName)}`;
+    const parsedRemote = new URL(remoteFileUrl);
+    const transport = parsedRemote.protocol === 'https:' ? https : http;
+
+    const headers = {
+      'Content-Type': MIME_TYPES[job.ext.toLowerCase()] || 'application/octet-stream',
+    };
+    if (expectedSize > 0) headers['Content-Length'] = expectedSize;
+    if (authHeader) headers.Authorization = authHeader;
+
+    const davReq = transport.request(
+      {
+        method: 'PUT',
+        hostname: parsedRemote.hostname,
+        port: parsedRemote.port || (parsedRemote.protocol === 'https:' ? 443 : 80),
+        path: parsedRemote.pathname + parsedRemote.search,
+        headers,
+        rejectUnauthorized: config.webdavRejectUnauthorized,
+      },
+      (davRes) => {
+        davRes.resume();
+        davRes.on('end', () => {
+          if (aborted) return;
+          if (davRes.statusCode >= 200 && davRes.statusCode < 300) {
+            finalizeSuccess(`HTTP ${davRes.statusCode} → ${remoteFileUrl} (${formatBytes(loaded)})`);
+          } else {
+            finalizeFailure(502, `QNAP WebDAV returned HTTP ${davRes.statusCode}`);
+          }
+        });
+      }
+    );
+
+    job.abortHandle = () => {
+      try { davReq.destroy(); } catch (_) {}
+      finalizeFailure(499, 'WebDAV upload cancelled.', true);
+    };
+
+    davReq.on('error', (err) => finalizeFailure(502, `QNAP WebDAV error: ${err.message}`));
+
+    req.on('data', (chunk) => {
+      hash.update(chunk);
+      updateProgress(chunk.length);
+    });
+
+    req.on('close', () => {
+      if (!req.complete && !finished && !aborted) {
+        try { davReq.destroy(); } catch (_) {}
+        finalizeFailure(499, 'Browser upload disconnected.', true);
+      }
+    });
+
+    req.on('error', (err) => {
+      try { davReq.destroy(); } catch (_) {}
+      finalizeFailure(500, `Upload stream error: ${err.message}`);
+    });
+
+    req.pipe(davReq);
+    req.resume();
+    return;
+  }
+
+  // Mode C: Simulation Mode (streams & hashes real browser bytes without writing to disk)
+  job.abortHandle = () => {
+    try { req.destroy(); } catch (_) {}
+    finalizeFailure(499, 'Simulated browser upload cancelled.', true);
+  };
+
+  req.on('data', (chunk) => {
+    hash.update(chunk);
+    updateProgress(chunk.length);
+  });
+
+  req.on('close', () => {
+    if (!req.complete && !finished && !aborted) {
+      finalizeFailure(499, 'Browser upload cancelled.', true);
+    }
+  });
+
+  req.on('error', (err) => finalizeFailure(500, `Upload stream error: ${err.message}`));
+
+  req.on('end', () => {
+    if (aborted) return;
+    finalizeSuccess(`Simulated ${formatBytes(loaded)} → ${destPath}`);
+  });
+
+  req.resume();
+}
+
 // ============================================================================
 // 7. EMBEDDED WEB UI (SINGLE-FILE STUDIO FRONTEND)
 // ============================================================================
@@ -1451,6 +1743,10 @@ const WEB_UI_HTML = `<!DOCTYPE html>
   </style>
 </head>
 <body class="bg-slate-950 text-slate-100 font-sans antialiased min-h-screen flex flex-col">
+
+  <!-- Hidden Browser File Inputs for Local SD Card Folder & Video Selection -->
+  <input id="browserFolderInput" type="file" webkitdirectory directory multiple class="hidden" />
+  <input id="browserFilesInput" type="file" multiple accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.mts,.mxf,.m4v" class="hidden" />
 
   <!-- Top Header -->
   <header class="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 shadow-lg shadow-black/25">
@@ -1499,17 +1795,23 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       <div class="bg-slate-900 border border-slate-800 rounded-2xl p-4 shadow-xl shadow-black/20 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2.5">
           <div class="flex flex-wrap items-center gap-2">
+            <button id="btnSelectLocalFolder" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shadow-md shadow-emerald-600/20 transition cursor-pointer">
+              Select Local SD Folder
+            </button>
+            <button id="btnSelectLocalFiles" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 transition cursor-pointer">
+              Select Local Videos
+            </button>
             <button id="btnScanNow" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer">
-              Scan SD Cards Now
+              Scan Server SD
             </button>
             <button id="btnSimulateSD" type="button" class="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 transition cursor-pointer">
-              Simulate SD Card Insert
+              Simulate SD Insert
             </button>
           </div>
 
           <!-- Manual Local Path Mount -->
           <form id="manualMountForm" class="flex items-center gap-2 flex-1 sm:flex-initial min-w-[240px]">
-            <input id="manualPathInput" type="text" placeholder="Mount folder path (e.g. /Volumes/SD_CARD)" class="flex-1 sm:w-64 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500" />
+            <input id="manualPathInput" type="text" placeholder="Server path (e.g. /Volumes/SD_CARD)" class="flex-1 sm:w-56 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none focus:border-cyan-500" />
             <button type="submit" class="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition cursor-pointer">
               Mount
             </button>
@@ -1518,7 +1820,7 @@ const WEB_UI_HTML = `<!DOCTYPE html>
 
         <!-- Detected Volumes Strip -->
         <div id="volumesBar" class="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80 text-xs">
-          <span class="text-slate-500">Auto-watcher active — insert an SD card or click Simulate SD Card Insert.</span>
+          <span class="text-slate-500">Select your local SD card folder in the browser, or wait for server auto-detection.</span>
         </div>
       </div>
 
@@ -1804,11 +2106,17 @@ const WEB_UI_HTML = `<!DOCTYPE html>
     (function () {
       'use strict';
 
+      var VIDEO_EXTS = { mp4: 1, mov: 1, mkv: 1, avi: 1, webm: 1, mts: 1, mxf: 1, m4v: 1 };
+
       var ui = {
-        volumes: [],
+        serverVolumes: [],
+        browserVolumes: [],
         activeVolumeId: null,
         selectedIds: {},
-        queue: [],
+        serverQueue: [],
+        browserJobs: [],
+        browserUploading: false,
+        browserNotifiedBatches: {},
         activityLogs: [],
         sentEmails: [],
         config: null,
@@ -1816,6 +2124,7 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         extFilter: 'ALL',
         sortBy: 'name-asc',
         activeTab: 'media',
+        objectUrls: [],
       };
 
       function $(id) { return document.getElementById(id); }
@@ -1824,6 +2133,11 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         return String(s == null ? '' : s)
           .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
           .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
+
+      function getExt(name) {
+        var i = String(name || '').lastIndexOf('.');
+        return i > 0 ? name.slice(i + 1).toLowerCase() : '';
       }
 
       function fmtBytes(b) {
@@ -1864,11 +2178,38 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         });
       }
 
+      function getAllVolumes() {
+        return ui.browserVolumes.concat(ui.serverVolumes);
+      }
+
       function getActiveVolume() {
-        for (var i = 0; i < ui.volumes.length; i++) {
-          if (ui.volumes[i].id === ui.activeVolumeId) return ui.volumes[i];
+        var all = getAllVolumes();
+        for (var i = 0; i < all.length; i++) {
+          if (all[i].id === ui.activeVolumeId) return all[i];
         }
-        return ui.volumes[0] || null;
+        return all[0] || null;
+      }
+
+      function getMergedQueue() {
+        var byId = {};
+        var merged = [];
+        ui.browserJobs.forEach(function (bj) {
+          byId[bj.jobId] = bj;
+          merged.push(bj);
+        });
+        ui.serverQueue.forEach(function (sj) {
+          if (byId[sj.jobId]) {
+            var local = byId[sj.jobId];
+            // Sync SHA-256 and final server error messages onto the local browser job
+            if (sj.sha256) local.sha256 = sj.sha256;
+            if (local.status !== 'uploading' && local.status !== 'queued' && sj.errorMessage && !local.errorMessage) {
+              local.errorMessage = sj.errorMessage;
+            }
+          } else {
+            merged.push(sj);
+          }
+        });
+        return merged;
       }
 
       function getFilteredFiles() {
@@ -1889,8 +2230,10 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       }
 
       function renderVolumesAndMedia() {
+        var allVols = getAllVolumes();
         var vol = getActiveVolume();
         if (vol) {
+          ui.activeVolumeId = vol.id;
           $('headerVolumeLabel').textContent = vol.name;
           $('headerFileCount').textContent = String(vol.fileCount);
           $('headerTotalSize').textContent = fmtBytes(vol.totalSize);
@@ -1903,15 +2246,17 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         }
 
         // Volumes strip
-        if (!ui.volumes.length) {
-          $('volumesBar').innerHTML = '<span class="text-slate-500">Auto-watcher active — insert an SD card, mount a folder path, or click Simulate SD Card Insert.</span>';
+        if (!allVols.length) {
+          $('volumesBar').innerHTML = '<span class="text-slate-500">Click <strong class="text-emerald-300">Select Local SD Folder</strong> to pick files from your computer, or wait for server auto-detection.</span>';
         } else {
-          $('volumesBar').innerHTML = ui.volumes.map(function (v) {
+          $('volumesBar').innerHTML = allVols.map(function (v) {
             var active = vol && v.id === vol.id;
+            var sourceTag = v.source === 'browser' ? '<span class="px-1.5 py-0.5 rounded text-[9px] font-mono uppercase bg-emerald-500/20 text-emerald-300">Local</span>' : '';
             return '<div class="inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 ' +
               (active ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200' : 'bg-slate-800/70 border-slate-700 text-slate-300') + '">' +
+              sourceTag +
               '<button type="button" data-vol-id="' + esc(v.id) + '" class="font-semibold cursor-pointer">' + esc(v.name) + ' (' + v.fileCount + ')</button>' +
-              '<button type="button" data-eject-id="' + esc(v.id) + '" title="Eject from UI" class="ml-1 text-slate-400 hover:text-rose-300 cursor-pointer">&times;</button>' +
+              '<button type="button" data-eject-id="' + esc(v.id) + '" data-eject-source="' + esc(v.source || 'server') + '" title="Eject from UI" class="ml-1 text-slate-400 hover:text-rose-300 cursor-pointer">&times;</button>' +
               '</div>';
           }).join('');
         }
@@ -1932,8 +2277,8 @@ const WEB_UI_HTML = `<!DOCTYPE html>
 
         // Media list
         if (!vol || !vol.files.length) {
-          $('mediaList').innerHTML = '<div class="text-center py-14 border-2 border-dashed border-slate-800 rounded-2xl text-slate-400 text-sm">' +
-            'No video files detected yet. Insert an SD card (auto-detected by Node.js), mount a folder above, or click <strong class="text-cyan-300">Simulate SD Card Insert</strong>.</div>';
+          $('mediaList').innerHTML = '<div class="text-center py-14 border-2 border-dashed border-slate-800 rounded-2xl text-slate-400 text-sm px-4">' +
+            'No video files loaded yet. Click <strong class="text-emerald-300">Select Local SD Folder</strong> or <strong class="text-slate-200">Select Local Videos</strong> to upload directly from your browser, or click <strong class="text-cyan-300">Simulate SD Insert</strong>.</div>';
         } else {
           var items = getFilteredFiles();
           if (!items.length) {
@@ -1949,6 +2294,7 @@ const WEB_UI_HTML = `<!DOCTYPE html>
                 '<div class="flex items-center gap-2">' +
                 '<span class="text-xs sm:text-sm font-semibold text-white truncate">' + esc(f.name) + '</span>' +
                 '<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-900 text-cyan-300 border border-slate-700">' + esc(f.ext) + '</span>' +
+                (f.isBrowserLocal ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-300">Browser</span>' : '') +
                 (f.uploadedStatus === 'uploaded' ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-500/20 text-emerald-300">Archived</span>' : '') +
                 '</div>' +
                 '<div class="text-[11px] font-mono text-slate-400 truncate">' + esc(f.relativePath) + (f.resolution ? ' • ' + esc(f.resolution) : '') + '</div>' +
@@ -1979,13 +2325,14 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       }
 
       function renderQueue() {
-        $('badgeQueue').textContent = String(ui.queue.length);
-        var active = ui.queue.filter(function (j) { return j.status !== 'cancelled'; });
+        var queue = getMergedQueue();
+        $('badgeQueue').textContent = String(queue.length);
+        var active = queue.filter(function (j) { return j.status !== 'cancelled'; });
         var total = active.reduce(function (s, j) { return s + j.size; }, 0);
         var loaded = active.reduce(function (s, j) { return s + (j.status === 'uploaded' ? j.size : j.loadedBytes); }, 0);
         var pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-        var uploading = ui.queue.find(function (j) { return j.status === 'uploading'; });
-        var failed = ui.queue.filter(function (j) { return j.status === 'failed'; });
+        var uploading = queue.find(function (j) { return j.status === 'uploading'; });
+        var failed = queue.filter(function (j) { return j.status === 'failed'; });
 
         $('overallPct').textContent = pct + '%';
         $('overallBar').style.width = pct + '%';
@@ -1994,9 +2341,9 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         $('btnRetryFailed').classList.toggle('hidden', failed.length === 0);
         $('queueSubtitle').textContent = uploading
           ? 'Transferring ' + uploading.name + ' → ' + uploading.destinationPath
-          : (ui.queue.length ? ui.queue.filter(function (j) { return j.status === 'uploaded'; }).length + ' of ' + ui.queue.length + ' completed.' : 'No active transfers.');
+          : (queue.length ? queue.filter(function (j) { return j.status === 'uploaded'; }).length + ' of ' + queue.length + ' completed.' : 'No active transfers.');
 
-        if (!ui.queue.length) {
+        if (!queue.length) {
           $('queueList').innerHTML = '<div class="text-center py-14 border-2 border-dashed border-slate-800 rounded-2xl text-slate-400 text-xs sm:text-sm">Transfer queue is empty.</div>';
           return;
         }
@@ -2009,13 +2356,14 @@ const WEB_UI_HTML = `<!DOCTYPE html>
           cancelled: 'bg-amber-500/20 text-amber-300',
         };
 
-        $('queueList').innerHTML = ui.queue.map(function (j) {
+        $('queueList').innerHTML = queue.map(function (j) {
           return '<div class="p-3.5 rounded-xl bg-slate-800/45 border border-slate-800 space-y-2">' +
             '<div class="flex items-center justify-between gap-2">' +
             '<div class="min-w-0">' +
             '<div class="flex items-center gap-2">' +
             '<span class="text-xs sm:text-sm font-semibold text-white truncate">' + esc(j.name) + '</span>' +
             '<span class="px-2 py-0.5 rounded text-[10px] font-semibold uppercase ' + (badgeMap[j.status] || '') + '">' + esc(j.status) + '</span>' +
+            (j.isBrowserJob ? '<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/15 text-emerald-300">Browser Stream</span>' : '') +
             '</div>' +
             '<div class="text-[11px] font-mono text-slate-400 truncate">→ ' + esc(j.destinationPath) + ' • ' + fmtBytes(j.size) + '</div>' +
             '</div>' +
@@ -2053,6 +2401,266 @@ const WEB_UI_HTML = `<!DOCTYPE html>
             (a.emailId ? '<button type="button" data-email-id="' + esc(a.emailId) + '" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 shrink-0 cursor-pointer">Preview Email</button>' : '') +
             '</div>';
         }).join('');
+      }
+
+      // ---- Browser-Side Local SD Card Scanning & Streaming Upload ----
+
+      function walkBrowserDir(dirHandle, basePath) {
+        var collected = [];
+        var iter = dirHandle.values();
+        function next() {
+          return iter.next().then(function (step) {
+            if (step.done) return collected;
+            var entry = step.value;
+            var rel = basePath ? (basePath + '/' + entry.name) : entry.name;
+            if (entry.kind === 'file') {
+              var ext = getExt(entry.name);
+              if (VIDEO_EXTS[ext]) {
+                return entry.getFile().then(function (file) {
+                  collected.push({ file: file, relativePath: rel, ext: ext });
+                  return next();
+                }).catch(function () { return next(); });
+              }
+              return next();
+            } else if (entry.kind === 'directory') {
+              if (entry.name.charAt(0) === '.' || entry.name === '$RECYCLE.BIN' || entry.name === 'System Volume Information') {
+                return next();
+              }
+              return walkBrowserDir(entry, rel).then(function (nested) {
+                collected = collected.concat(nested);
+                return next();
+              });
+            }
+            return next();
+          });
+        }
+        return next();
+      }
+
+      function mountBrowserEntries(entries, volumeName) {
+        if (!entries.length) {
+          toast('No supported video files (.mp4, .mov, .mkv, .avi, .webm, .mts, .mxf) found in "' + volumeName + '".', 'warning');
+          return;
+        }
+        var volId = 'bvol_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+        var files = entries.map(function (e, idx) {
+          return {
+            id: 'bvid_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 5),
+            volumeId: volId,
+            name: e.file.name,
+            relativePath: e.relativePath || e.file.name,
+            ext: e.ext.toUpperCase(),
+            size: e.file.size,
+            lastModified: e.file.lastModified || Date.now(),
+            isSimulated: false,
+            isBrowserLocal: true,
+            fileObj: e.file,
+            uploadedStatus: null,
+          };
+        });
+        files.sort(function (a, b) { return a.name.localeCompare(b.name); });
+        var totalSize = files.reduce(function (s, f) { return s + f.size; }, 0);
+
+        ui.browserVolumes.unshift({
+          id: volId,
+          name: volumeName,
+          rootPath: 'Browser Local (' + volumeName + ')',
+          source: 'browser',
+          detectedAt: Date.now(),
+          fileCount: files.length,
+          totalSize: totalSize,
+          files: files,
+        });
+        ui.activeVolumeId = volId;
+        ui.selectedIds = {};
+        files.forEach(function (f) { ui.selectedIds[f.id] = true; });
+        switchTab('media');
+        renderVolumesAndMedia();
+        toast('Loaded ' + files.length + ' local video(s) from "' + volumeName + '".', 'success');
+      }
+
+      function handleBrowserFileInputList(fileList, fallbackLabel) {
+        var arr = Array.prototype.slice.call(fileList || []);
+        if (!arr.length) return;
+        var volumeName = fallbackLabel || 'LOCAL_SD_CARD';
+        if (arr[0].webkitRelativePath && arr[0].webkitRelativePath.indexOf('/') !== -1) {
+          volumeName = arr[0].webkitRelativePath.split('/')[0];
+        }
+        var entries = [];
+        for (var i = 0; i < arr.length; i++) {
+          var f = arr[i];
+          var ext = getExt(f.name);
+          if (VIDEO_EXTS[ext]) {
+            entries.push({ file: f, relativePath: f.webkitRelativePath || f.name, ext: ext });
+          }
+        }
+        mountBrowserEntries(entries, volumeName);
+      }
+
+      function selectLocalSDFolder() {
+        if (typeof window.showDirectoryPicker === 'function') {
+          window.showDirectoryPicker({ mode: 'read' }).then(function (dirHandle) {
+            toast('Scanning local folder "' + dirHandle.name + '"...', 'info');
+            return walkBrowserDir(dirHandle, '').then(function (entries) {
+              mountBrowserEntries(entries, dirHandle.name);
+            });
+          }).catch(function (err) {
+            if (err && err.name === 'AbortError') return;
+            $('browserFolderInput').value = '';
+            $('browserFolderInput').click();
+          });
+          return;
+        }
+        $('browserFolderInput').value = '';
+        $('browserFolderInput').click();
+      }
+
+      function enqueueBrowserUploads(selectedFiles, vol) {
+        var batchId = 'bbatch_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+        var destPath = (ui.config && ui.config.resolvedDestination) || '/share/Multimedia/SD_Ingest';
+        var newJobs = selectedFiles.map(function (f, idx) {
+          return {
+            jobId: 'bjob_' + Date.now() + '_' + idx + '_' + Math.random().toString(36).slice(2, 6),
+            batchId: batchId,
+            fileId: f.id,
+            fileRef: f,
+            fileObj: f.fileObj,
+            name: f.name,
+            relativePath: f.relativePath,
+            ext: f.ext,
+            size: f.size,
+            volumeName: vol.name,
+            destinationPath: destPath,
+            status: 'queued',
+            progress: 0,
+            loadedBytes: 0,
+            speedBps: 0,
+            sha256: '',
+            errorMessage: '',
+            isBrowserJob: true,
+            xhr: null,
+          };
+        });
+        ui.browserJobs = newJobs.concat(ui.browserJobs);
+        switchTab('queue');
+        renderQueue();
+        toast('Uploading ' + newJobs.length + ' local video(s) to QNAP NAS...', 'info');
+        processBrowserUploadQueue();
+      }
+
+      function uploadSingleBrowserJob(job) {
+        return new Promise(function (resolve) {
+          job.status = 'uploading';
+          job.errorMessage = '';
+          job.progress = 0;
+          job.loadedBytes = 0;
+          renderQueue();
+
+          var qs = 'jobId=' + encodeURIComponent(job.jobId) +
+            '&batchId=' + encodeURIComponent(job.batchId) +
+            '&filename=' + encodeURIComponent(job.name) +
+            '&relativePath=' + encodeURIComponent(job.relativePath) +
+            '&volumeName=' + encodeURIComponent(job.volumeName) +
+            '&size=' + encodeURIComponent(String(job.size));
+
+          var xhr = new XMLHttpRequest();
+          job.xhr = xhr;
+          var lastLoaded = 0;
+          var lastTs = Date.now();
+
+          xhr.upload.onprogress = function (ev) {
+            if (!ev.lengthComputable) return;
+            var now = Date.now();
+            var dt = Math.max(0.05, (now - lastTs) / 1000);
+            job.speedBps = Math.max(0, ev.loaded - lastLoaded) / dt;
+            job.loadedBytes = ev.loaded;
+            job.progress = Math.min(99, Math.round((ev.loaded / ev.total) * 100));
+            lastLoaded = ev.loaded;
+            lastTs = now;
+            renderQueue();
+          };
+
+          xhr.onload = function () {
+            job.xhr = null;
+            job.speedBps = 0;
+            if (xhr.status >= 200 && xhr.status < 300) {
+              try {
+                var resp = JSON.parse(xhr.responseText || '{}');
+                if (resp.job && resp.job.sha256) job.sha256 = resp.job.sha256;
+                if (resp.job && resp.job.destinationPath) job.destinationPath = resp.job.destinationPath;
+              } catch (_) {}
+              job.status = 'uploaded';
+              job.progress = 100;
+              job.loadedBytes = job.size;
+              if (job.fileRef) job.fileRef.uploadedStatus = 'uploaded';
+              renderVolumesAndMedia();
+            } else {
+              job.status = 'failed';
+              var msg = 'HTTP ' + xhr.status;
+              try {
+                var errJson = JSON.parse(xhr.responseText || '{}');
+                if (errJson.error) msg = errJson.error;
+              } catch (_) {}
+              job.errorMessage = msg;
+              toast('Upload failed for ' + job.name + ': ' + msg, 'error');
+            }
+            renderQueue();
+            resolve();
+          };
+
+          xhr.onerror = function () {
+            job.xhr = null;
+            job.speedBps = 0;
+            job.status = 'failed';
+            job.errorMessage = 'Network connection lost while streaming to server.';
+            renderQueue();
+            resolve();
+          };
+
+          xhr.onabort = function () {
+            job.xhr = null;
+            job.speedBps = 0;
+            job.status = 'cancelled';
+            renderQueue();
+            resolve();
+          };
+
+          xhr.open('POST', '/api/upload/stream?' + qs, true);
+          xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+          xhr.send(job.fileObj);
+        });
+      }
+
+      function processBrowserUploadQueue() {
+        if (ui.browserUploading) return;
+        ui.browserUploading = true;
+
+        function nextJob() {
+          var job = null;
+          // Process oldest queued browser job first so batch order matches user selection
+          for (var i = ui.browserJobs.length - 1; i >= 0; i--) {
+            if (ui.browserJobs[i].status === 'queued') { job = ui.browserJobs[i]; break; }
+          }
+          if (!job) {
+            ui.browserUploading = false;
+            renderQueue();
+            return;
+          }
+
+          uploadSingleBrowserJob(job).then(function () {
+            // Check if this batch finished and trigger consolidated batch summary email
+            var batchJobs = ui.browserJobs.filter(function (j) { return j.batchId === job.batchId; });
+            var stillPending = batchJobs.some(function (j) { return j.status === 'queued' || j.status === 'uploading'; });
+            var anyUploaded = batchJobs.some(function (j) { return j.status === 'uploaded'; });
+            if (!stillPending && anyUploaded && !ui.browserNotifiedBatches[job.batchId]) {
+              ui.browserNotifiedBatches[job.batchId] = true;
+              apiJson('/api/upload/batch-complete', 'POST', { batchId: job.batchId }).catch(function () {});
+            }
+            nextJob();
+          });
+        }
+
+        nextJob();
       }
 
       function populateConfigForm(cfg) {
@@ -2121,6 +2729,15 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         if (f.isSimulated) {
           player.classList.add('hidden');
           $('videoSimNotice').classList.remove('hidden');
+        } else if (f.isBrowserLocal && f.fileObj) {
+          $('videoSimNotice').classList.add('hidden');
+          player.classList.remove('hidden');
+          if (!f.previewUrl) {
+            f.previewUrl = URL.createObjectURL(f.fileObj);
+            ui.objectUrls.push(f.previewUrl);
+          }
+          player.src = f.previewUrl;
+          player.play().catch(function () {});
         } else {
           $('videoSimNotice').classList.add('hidden');
           player.classList.remove('hidden');
@@ -2191,14 +2808,27 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         btn.addEventListener('click', function () { switchTab(btn.dataset.tab); });
       });
 
+      $('btnSelectLocalFolder').addEventListener('click', selectLocalSDFolder);
+      $('btnSelectLocalFiles').addEventListener('click', function () {
+        $('browserFilesInput').value = '';
+        $('browserFilesInput').click();
+      });
+      $('browserFolderInput').addEventListener('change', function (e) {
+        handleBrowserFileInputList(e.target.files, 'LOCAL_SD_CARD');
+      });
+      $('browserFilesInput').addEventListener('change', function (e) {
+        handleBrowserFileInputList(e.target.files, 'SELECTED_VIDEOS');
+      });
+
       $('btnScanNow').addEventListener('click', function () {
         apiJson('/api/volumes/scan', 'POST').then(function () {
-          toast('Scanned system mount points for SD cards.', 'info');
+          toast('Scanned server mount points for SD cards.', 'info');
         }).catch(function (e) { toast(e.message, 'error'); });
       });
 
       $('btnSimulateSD').addEventListener('click', function () {
-        apiJson('/api/volumes/simulate', 'POST').then(function () {
+        apiJson('/api/volumes/simulate', 'POST').then(function (res) {
+          ui.activeVolumeId = res.volumeId;
           toast('Mounted simulated SD card with 6 sample clips.', 'success');
           switchTab('media');
         }).catch(function (e) { toast(e.message, 'error'); });
@@ -2207,9 +2837,10 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       $('manualMountForm').addEventListener('submit', function (e) {
         e.preventDefault();
         var p = $('manualPathInput').value.trim();
-        if (!p) return toast('Enter a folder or SD card path to mount.', 'warning');
-        apiJson('/api/volumes/mount', 'POST', { path: p }).then(function () {
+        if (!p) return toast('Enter a server folder or SD card path to mount.', 'warning');
+        apiJson('/api/volumes/mount', 'POST', { path: p }).then(function (res) {
           $('manualPathInput').value = '';
+          ui.activeVolumeId = res.volumeId;
           toast('Mounted directory: ' + p, 'success');
           switchTab('media');
         }).catch(function (err) { toast(err.message, 'error'); });
@@ -2218,8 +2849,17 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       $('volumesBar').addEventListener('click', function (e) {
         var ejectBtn = e.target.closest('[data-eject-id]');
         if (ejectBtn) {
-          apiJson('/api/volumes/' + encodeURIComponent(ejectBtn.dataset.ejectId), 'DELETE')
-            .then(function () { toast('Volume removed from workspace.', 'info'); });
+          var eid = ejectBtn.dataset.ejectId;
+          if (ejectBtn.dataset.ejectSource === 'browser') {
+            ui.browserVolumes = ui.browserVolumes.filter(function (v) { return v.id !== eid; });
+            if (ui.activeVolumeId === eid) ui.activeVolumeId = null;
+            ui.selectedIds = {};
+            renderVolumesAndMedia();
+            toast('Local browser volume removed.', 'info');
+          } else {
+            apiJson('/api/volumes/' + encodeURIComponent(eid), 'DELETE')
+              .then(function () { toast('Volume removed from workspace.', 'info'); });
+          }
           return;
         }
         var volBtn = e.target.closest('[data-vol-id]');
@@ -2261,28 +2901,79 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       });
 
       $('btnUploadSelected').addEventListener('click', function () {
-        var ids = Object.keys(ui.selectedIds).filter(function (k) { return ui.selectedIds[k]; });
-        if (!ids.length) return;
+        var vol = getActiveVolume();
+        if (!vol) return;
+        var selectedFiles = vol.files.filter(function (f) { return Boolean(ui.selectedIds[f.id]); });
+        if (!selectedFiles.length) return;
+
         saveConfigFromForm().then(function () {
-          return apiJson('/api/upload', 'POST', { fileIds: ids });
-        }).then(function (res) {
-          toast('Queued ' + res.queued + ' video(s) for QNAP upload.', 'success');
-          switchTab('queue');
+          if (vol.source === 'browser') {
+            enqueueBrowserUploads(selectedFiles, vol);
+            return;
+          }
+          var ids = selectedFiles.map(function (f) { return f.id; });
+          return apiJson('/api/upload', 'POST', { fileIds: ids }).then(function (res) {
+            toast('Queued ' + res.queued + ' video(s) for QNAP upload.', 'success');
+            switchTab('queue');
+          });
         }).catch(function (err) { toast(err.message, 'error'); });
       });
 
       $('queueList').addEventListener('click', function (e) {
         var c = e.target.closest('[data-cancel-job]');
-        if (c) apiJson('/api/queue/' + encodeURIComponent(c.dataset.cancelJob) + '/cancel', 'POST');
+        if (c) {
+          var cid = c.dataset.cancelJob;
+          var bJob = ui.browserJobs.find(function (j) { return j.jobId === cid; });
+          if (bJob) {
+            if (bJob.xhr) bJob.xhr.abort();
+            else { bJob.status = 'cancelled'; renderQueue(); }
+            return;
+          }
+          apiJson('/api/queue/' + encodeURIComponent(cid) + '/cancel', 'POST');
+          return;
+        }
         var r = e.target.closest('[data-retry-job]');
-        if (r) apiJson('/api/queue/' + encodeURIComponent(r.dataset.retryJob) + '/retry', 'POST');
+        if (r) {
+          var rid = r.dataset.retryJob;
+          var rbJob = ui.browserJobs.find(function (j) { return j.jobId === rid; });
+          if (rbJob) {
+            rbJob.status = 'queued';
+            rbJob.progress = 0;
+            rbJob.loadedBytes = 0;
+            rbJob.errorMessage = '';
+            delete ui.browserNotifiedBatches[rbJob.batchId];
+            renderQueue();
+            processBrowserUploadQueue();
+            return;
+          }
+          apiJson('/api/queue/' + encodeURIComponent(rid) + '/retry', 'POST');
+        }
       });
 
       $('btnRetryFailed').addEventListener('click', function () {
+        var hasBrowserFailed = false;
+        ui.browserJobs.forEach(function (j) {
+          if (j.status === 'failed') {
+            j.status = 'queued';
+            j.progress = 0;
+            j.loadedBytes = 0;
+            j.errorMessage = '';
+            delete ui.browserNotifiedBatches[j.batchId];
+            hasBrowserFailed = true;
+          }
+        });
+        if (hasBrowserFailed) {
+          renderQueue();
+          processBrowserUploadQueue();
+        }
         apiJson('/api/queue/retry-failed', 'POST').then(function () { toast('Retrying failed uploads...', 'info'); });
       });
 
       $('btnClearDone').addEventListener('click', function () {
+        ui.browserJobs = ui.browserJobs.filter(function (j) {
+          return j.status === 'queued' || j.status === 'uploading' || j.status === 'failed';
+        });
+        renderQueue();
         apiJson('/api/queue/clear-done', 'POST');
       });
 
@@ -2341,12 +3032,14 @@ const WEB_UI_HTML = `<!DOCTYPE html>
         };
         es.addEventListener('volumes', function (ev) {
           var data = JSON.parse(ev.data);
-          ui.volumes = data.volumes || [];
-          ui.activeVolumeId = data.activeVolumeId;
+          ui.serverVolumes = data.volumes || [];
+          if (!ui.activeVolumeId && data.activeVolumeId) {
+            ui.activeVolumeId = data.activeVolumeId;
+          }
           renderVolumesAndMedia();
         });
         es.addEventListener('queue', function (ev) {
-          ui.queue = JSON.parse(ev.data) || [];
+          ui.serverQueue = JSON.parse(ev.data) || [];
           renderQueue();
         });
         es.addEventListener('activity', function (ev) {
@@ -2361,9 +3054,9 @@ const WEB_UI_HTML = `<!DOCTYPE html>
       }
 
       apiJson('/api/state').then(function (data) {
-        ui.volumes = data.volumes.volumes || [];
+        ui.serverVolumes = data.volumes.volumes || [];
         ui.activeVolumeId = data.volumes.activeVolumeId;
-        ui.queue = data.queue || [];
+        ui.serverQueue = data.queue || [];
         ui.activityLogs = data.activityLogs || [];
         ui.sentEmails = data.sentEmails || [];
         populateConfigForm(data.config);
@@ -2569,6 +3262,36 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, config: pubCfg });
     }
 
+    // 10b. Direct Browser-to-Server Binary Stream Upload (for OpenShift / remote clients)
+    if (method === 'POST' && pathname === '/api/upload/stream') {
+      return await handleBrowserStreamUpload(req, res, parsedUrl);
+    }
+
+    // 10c. Trigger Consolidated Batch Email After Browser Finishes Uploading a Batch
+    if (method === 'POST' && pathname === '/api/upload/batch-complete') {
+      const body = await readJsonBody(req);
+      const batchId = body.batchId;
+      if (!batchId) return sendJson(res, 400, { error: 'Missing batchId.' });
+
+      if (config.emailEnabled && config.emailFrequency === 'batch') {
+        const unsentDone = state.queue.filter(
+          (j) => j.batchId === batchId && j.status === 'uploaded' && !j.emailSent
+        );
+        if (unsentDone.length > 0) {
+          unsentDone.forEach((j) => { j.emailSent = true; });
+          await dispatchEmailNotification(
+            unsentDone,
+            unsentDone[0].destinationPath,
+            unsentDone[0].volumeName
+          ).catch((err) => {
+            logActivity('email', 'Email Dispatch Error', err.message, 'error');
+          });
+          return sendJson(res, 200, { ok: true, emailed: unsentDone.length });
+        }
+      }
+      return sendJson(res, 200, { ok: true, emailed: 0 });
+    }
+
     // 11. Enqueue Selected Video Files for Upload
     if (method === 'POST' && pathname === '/api/upload') {
       const body = await readJsonBody(req);
@@ -2705,6 +3428,9 @@ const server = http.createServer(async (req, res) => {
 // ============================================================================
 // 9. SERVER STARTUP & GRACEFUL SHUTDOWN
 // ============================================================================
+
+// Disable Node's default 5-minute request timeout so multi-GB 4K uploads never abort mid-stream
+server.requestTimeout = 0;
 
 server.listen(config.port, config.host, () => {
   console.log('================================================================');
