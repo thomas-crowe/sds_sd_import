@@ -4,7 +4,7 @@
 "description": "Zero-dependency Node.js SD-to-QNAP Media Ingest Utility",
 "main": "qnap_sd_ingest.js",
 "scripts": {
-"start": "qnap_sd_ingest.js"
+"start": "./qnap_sd_ingest.js"
 },
 "engines": {
 "node": ">=18.0.0"
